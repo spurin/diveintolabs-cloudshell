@@ -1,6 +1,6 @@
 # DiveInto Labs - Google Cloud Shell
 
-![DiveInto](https://raw.githubusercontent.com/spurin/diveintolabs-cloudshell/main/logo.jpg)
+![DiveInto](https://ik.imagekit.io/diveinto/Lab%20Images/DiveInto%20Labs.png?tr=w-1000,f-auto,q-auto)
 
 This tutorial provides you with the DiveInto Labs, accessible in your browser 🚀
 
