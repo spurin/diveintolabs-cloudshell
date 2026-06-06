@@ -1,6 +1,6 @@
 # DiveInto Labs - Google Cloud Shell
 
-![DiveInto](https://raw.githubusercontent.com/spurin/diveintolabs-cloudshell/main/logo.jpg)
+![DiveInto](https://ik.imagekit.io/diveinto/Lab%20Images/KubernetesJames.png?tr=w-600,f-auto,q-auto)
 
 The DiveInto Labs environment, via Google Cloud Shell 🚀
 
