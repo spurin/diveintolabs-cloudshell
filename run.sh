@@ -386,6 +386,39 @@ ensure_host_mount_targets() {
   fi
 }
 
+# Reads the lines pfetch.py has completed since the last call. Milestones (the
+# download summary and each loaded image) are printed as permanent lines; the
+# live download progress goes into pf_status for the spinner. Uses the caller's
+# pf_seen and pf_status (bash dynamic scope).
+pfetch_drain() {
+  local total line got size rate
+  total="$(wc -l < "$1")"
+  (( total > pf_seen )) || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      "pfetch: downloaded "*)
+        line="${line#pfetch: }"
+        line="${line%, * redials)})"
+        printf "\r\033[K"
+        ok "${line^}"
+        pf_status="Verifying downloads"
+        ;;
+      "pfetch: loading"*)
+        pf_status="Loading images into Docker"
+        ;;
+      "Loaded image: "*)
+        printf "\r\033[K"
+        ok "Loaded ${line#Loaded image: }"
+        ;;
+      " "*" / "*" MB "*)
+        read -r got _ size _ rate _ <<<"$line"
+        pf_status="Downloading ${got} / ${size} MB (${rate} MB/s)"
+        ;;
+    esac
+  done < <(sed -n "$((pf_seen + 1)),${total}p" "$1")
+  pf_seen=$total
+}
+
 # In Cloud Shell, dockerd was seen carrying a whole pull over one data
 # connection to the mirror (eleven layers in flight, one socket receiving), and
 # one connection to the Google mirror runs at only a few MB/s. pfetch.py fetches
@@ -407,7 +440,8 @@ prefetch_images() {
     return 0
   fi
 
-  local script log workdir ref pid idx=0 rc=0 last
+  local script log workdir ref pid idx=0 rc=0
+  local pf_seen=0 pf_status="Contacting the registry mirror"
   local -a refs=()
 
   # Resolve each image once (shared with pull_and_pin) and keep only those
@@ -446,17 +480,16 @@ prefetch_images() {
 
   printf "%b" "$HIDE_CURSOR"
   while kill -0 "$pid" >/dev/null 2>&1; do
-    last="$(grep -E '^ +[0-9.]+ / |^Loaded image|^pfetch: loading' "$log" 2>/dev/null | tail -n1 | sed 's/^ *//; s/^pfetch: //' || true)"
-    printf "\r\033[K%b%s%b  %s" "$MAGENTA" "${SPINNER[idx]}" "$RESET" "${last:-starting}"
+    pfetch_drain "$log"
+    printf "\r\033[K%b%s%b  %s" "$MAGENTA" "${SPINNER[idx]}" "$RESET" "$pf_status"
     idx=$(( (idx + 1) % ${#SPINNER[@]} ))
     sleep 0.2
   done
   wait "$pid" || rc=$?
+  pfetch_drain "$log"
   printf "\r\033[K%b" "$SHOW_CURSOR"
 
-  if (( rc == 0 )); then
-    ok "$(grep -E '^pfetch: downloaded' "$log" | sed 's/^pfetch: //' || echo 'Prefetch complete')"
-  else
+  if (( rc != 0 )); then
     warn "Parallel prefetch did not complete; docker pull will fetch what is missing"
     sed 's/^/    /' "$log" | tail -n 5 >&2 || true
   fi
