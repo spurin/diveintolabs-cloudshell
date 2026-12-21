@@ -13,6 +13,11 @@ readonly -a PREPULL_IMAGES=(
   "spurin/diveintolabs:labapi"
 )
 readonly -a SPINNER=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+# Parallel prefetch helper. PFETCH_PY (a local file) overrides the download, for testing.
+readonly PFETCH_URL="${PFETCH_URL:-https://raw.githubusercontent.com/spurin/diveintolabs-cloudshell/refs/heads/main/pfetch.py}"
+readonly PFETCH_WORKERS="${PFETCH_WORKERS:-16}"
+# Digest refs resolved once from Docker Hub, shared by the prefetch and the pulls.
+declare -A RESOLVED=()
 
 if [[ -t 1 ]]; then
   BOLD="$(tput bold 2>/dev/null || true)"
@@ -138,9 +143,9 @@ resolve_digest_ref() {
 
 pull_and_pin() {
   local requested_ref="$1"
-  local digest_ref image_id
+  local digest_ref="${RESOLVED[$requested_ref]:-}" image_id
 
-  if digest_ref="$(resolve_digest_ref "$requested_ref")"; then
+  if [[ -n "$digest_ref" ]] || digest_ref="$(resolve_digest_ref "$requested_ref")"; then
     printf 'resolved=%s\n' "$digest_ref"
     docker pull "$digest_ref"
     image_id="$(docker image inspect --format '{{.Id}}' "$digest_ref")"
@@ -381,11 +386,123 @@ ensure_host_mount_targets() {
   fi
 }
 
+# Reads the lines pfetch.py has completed since the last call. Milestones (the
+# download summary and each loaded image) are printed as permanent lines; the
+# live download progress goes into pf_status for the spinner. Uses the caller's
+# pf_seen and pf_status (bash dynamic scope).
+pfetch_drain() {
+  local total line got size rate
+  total="$(wc -l < "$1")"
+  (( total > pf_seen )) || return 0
+  while IFS= read -r line; do
+    case "$line" in
+      "pfetch: downloaded "*)
+        line="${line#pfetch: }"
+        line="${line%, * redials)})"
+        printf "\r\033[K"
+        ok "${line^}"
+        pf_status="Verifying downloads"
+        ;;
+      "pfetch: loading"*)
+        pf_status="Loading images into Docker"
+        ;;
+      "Loaded image: "*)
+        printf "\r\033[K"
+        ok "Loaded ${line#Loaded image: }"
+        ;;
+      " "*" / "*" MB "*)
+        read -r got _ size _ rate _ <<<"$line"
+        pf_status="Downloading ${got} / ${size} MB (${rate} MB/s)"
+        ;;
+    esac
+  done < <(sed -n "$((pf_seen + 1)),${total}p" "$1")
+  pf_seen=$total
+}
+
+# In Cloud Shell, dockerd was seen carrying a whole pull over one data
+# connection to the mirror (eleven layers in flight, one socket receiving), and
+# one connection to the Google mirror runs at only a few MB/s. pfetch.py fetches
+# the layers through the same mirror over many connections and loads them into
+# Docker, so the pulls that follow find every layer present and finish in
+# seconds. Any failure here is non-fatal: prepull_images then downloads whatever
+# is still missing, as before. Set PFETCH=0 to skip it.
+prefetch_images() {
+  if [[ "${PFETCH:-1}" == "0" ]]; then
+    note "Parallel prefetch disabled (PFETCH=0)"
+    return 0
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    note "python3 not found; skipping parallel prefetch"
+    return 0
+  fi
+  if ! docker info --format '{{json .RegistryConfig.Mirrors}}' 2>/dev/null | grep -q 'https://'; then
+    note "No registry mirror configured; skipping parallel prefetch"
+    return 0
+  fi
+
+  local script log workdir ref pid idx=0 rc=0
+  local pf_seen=0 pf_status="Contacting the registry mirror"
+  local -a refs=()
+
+  # Resolve each image once (shared with pull_and_pin) and keep only those
+  # whose pinned digest is not already present locally.
+  for ref in "${PREPULL_IMAGES[@]}"; do
+    if RESOLVED["$ref"]="$(resolve_digest_ref "$ref")"; then
+      docker image inspect "${RESOLVED[$ref]}" >/dev/null 2>&1 && continue
+      refs+=("${ref}@${RESOLVED[$ref]#*@}")
+    else
+      unset 'RESOLVED[$ref]'
+      refs+=("$ref")
+    fi
+  done
+
+  if (( ${#refs[@]} == 0 )); then
+    ok "Lab images already present at their pinned digests"
+    return 0
+  fi
+
+  note "Prefetching ${#refs[@]} lab image(s) in parallel through the registry mirror"
+
+  script="$(mktemp)"
+  log="$(mktemp)"
+  workdir="$(mktemp -d)"
+
+  if [[ -n "${PFETCH_PY:-}" && -f "$PFETCH_PY" ]]; then
+    cp "$PFETCH_PY" "$script"
+  elif ! curl -fsSL "$PFETCH_URL" -o "$script"; then
+    warn "Could not download the prefetch helper; using docker pull"
+    rm -rf "$script" "$log" "$workdir"
+    return 0
+  fi
+
+  timeout 900 python3 "$script" -j "$PFETCH_WORKERS" --dir "$workdir/oci" "${refs[@]}" >"$log" 2>&1 &
+  pid=$!
+
+  printf "%b" "$HIDE_CURSOR"
+  while kill -0 "$pid" >/dev/null 2>&1; do
+    pfetch_drain "$log"
+    printf "\r\033[K%b%s%b  %s" "$MAGENTA" "${SPINNER[idx]}" "$RESET" "$pf_status"
+    idx=$(( (idx + 1) % ${#SPINNER[@]} ))
+    sleep 0.2
+  done
+  wait "$pid" || rc=$?
+  pfetch_drain "$log"
+  printf "\r\033[K%b" "$SHOW_CURSOR"
+
+  if (( rc != 0 )); then
+    warn "Parallel prefetch did not complete; docker pull will fetch what is missing"
+    sed 's/^/    /' "$log" | tail -n 5 >&2 || true
+  fi
+  rm -rf "$script" "$log" "$workdir"
+  return 0
+}
+
 
 main() {
   banner
   check_environment
   ensure_host_mount_targets
+  prefetch_images
   prepull_images
   teardown_previous_stack
   launch_stack
