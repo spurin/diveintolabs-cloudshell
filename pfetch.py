@@ -3,10 +3,14 @@
 
 In Cloud Shell, dockerd was seen carrying a whole pull over one data connection
 to the mirror (eleven layers in flight, one socket receiving), and a single
-connection to the Google mirror runs at ~1-4 MB/s.  This fetches layers as byte-range chunks over many connections (DNS resolved once
-and pinned), redials connections that crawl, verifies the sha256 of every
-index, manifest, config and layer, writes one OCI layout naming each image, and
-streams it into `docker load`.
+connection to the Google mirror runs at ~1-4 MB/s.  This fetches layers as
+byte-range chunks over many connections (DNS resolved once and pinned),
+redials connections that crawl, and verifies the sha256 of every index,
+manifest, config and layer.
+
+Images are downloaded largest first, one after another, and each is streamed
+into its own `docker load` as soon as its layers are complete, so unpacking
+overlaps the remaining downloads.  Images that share layers are loaded together.
 
 run.sh uses it as a warm-up: a later `docker pull` of the same index digest
 finds every layer present and completes in under a second, keeping the normal
@@ -14,8 +18,8 @@ image identity.  Exit 0 on success; non-zero means "let docker pull do it".
 
 usage: pfetch.py [-j WORKERS] [-c CHUNK_MB] [-k] REPO[:TAG][@DIGEST] ...
 """
-import argparse, hashlib, http.client, json, os, platform, shutil, socket
-import ssl, subprocess, sys, threading, time
+import argparse, hashlib, http.client, io, json, os, platform, shutil, socket
+import ssl, subprocess, sys, tarfile, threading, time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
 
@@ -127,6 +131,51 @@ def host_platform():
     return {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(m, m)
 
 
+class Image:
+    def __init__(self, repo, name, tag, mdig, mtype, msize, cdig, layers):
+        self.repo, self.name, self.tag = repo, name, tag
+        self.mdig, self.mtype, self.msize, self.cdig = mdig, mtype, msize, cdig
+        self.layers = layers                      # [(digest, size), ...]
+        self.size = sum(size for _, size in layers)
+
+    def blobs(self):
+        return [self.mdig, self.cdig] + [d for d, _ in self.layers]
+
+    def entry(self, arch):
+        return {"mediaType": self.mtype, "digest": self.mdig, "size": self.msize,
+                "platform": {"os": "linux", "architecture": arch},
+                "annotations": {"io.containerd.image.name": self.name,
+                                "org.opencontainers.image.ref.name": self.tag}}
+
+
+GROUP_MIN = 1 << 20   # shared layers this big put images into the same docker load
+
+
+def group_units(images):
+    """Group images that share sizeable layers, so each group is loaded in one
+    docker load (parallel loads of a big shared layer contend on containerd's
+    ingest locks).  Tiny shared layers, such as BuildKit's 32-byte empty layer,
+    are ignored here so they cannot chain unrelated images into one load."""
+    units = []
+    for img in images:
+        layers = {d for d, _ in img.layers}
+        big = {d for d, size in img.layers if size >= GROUP_MIN}
+        hits = [u for u in units if u["big"] & big]
+        if not hits:
+            units.append({"images": [img], "layers": set(layers), "big": big})
+            continue
+        keep = hits[0]
+        keep["images"].append(img)
+        keep["layers"] |= layers
+        keep["big"] |= big
+        for u in hits[1:]:
+            keep["images"] += u["images"]
+            keep["layers"] |= u["layers"]
+            keep["big"] |= u["big"]
+            units.remove(u)
+    return units
+
+
 class Fetcher:
     def __init__(self, base, workers, chunk, outdir):
         self.base, self.workers, self.chunk = base, workers, chunk
@@ -136,6 +185,7 @@ class Fetcher:
         self.done_bytes = 0
         self.redials = 0
         self.lock = threading.Lock()
+        self.verify_locks = {}
 
     def put_blob(self, digest, data):
         with open(os.path.join(self.blobdir, digest.split(":", 1)[1]), "wb") as f:
@@ -198,17 +248,83 @@ class Fetcher:
                 time.sleep(min(0.2 * attempt, 2))
         raise SystemExit(f"pfetch: giving up on {digest[:19]} bytes {start}-{end}")
 
-    def fetch_blobs(self, blobs):
-        """blobs: {digest: (repo, size)}; downloads all of them in parallel chunks."""
-        total = sum(size for _, size in blobs.values())
-        fds, jobs = {}, []
-        for digest, (repo, size) in sorted(blobs.items(), key=lambda kv: -kv[1][1]):
-            path = os.path.join(self.blobdir, digest.split(":", 1)[1])
-            fd = os.open(path + ".part", os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
-            os.ftruncate(fd, size)
-            fds[digest] = (fd, path)
-            for start in range(0, max(size, 1), self.chunk):
-                jobs.append((repo, digest, start, min(start + self.chunk, size) - 1, fd))
+    def path(self, digest):
+        return os.path.join(self.blobdir, digest.split(":", 1)[1])
+
+    def verify(self, digest):
+        """Hash a downloaded layer and move it into place (manifests and configs
+        are checked when fetched and are already in place).  A small layer can be
+        shared by two loads, so each digest is verified under its own lock."""
+        with self.lock:
+            lock = self.verify_locks.setdefault(digest, threading.Lock())
+        with lock:
+            path = self.path(digest)
+            if os.path.exists(path):
+                return
+            h = hashlib.sha256()
+            with open(path + ".part", "rb") as fh:
+                for buf in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(buf)
+            if "sha256:" + h.hexdigest() != digest:
+                raise RuntimeError(f"sha256 mismatch for {digest}")
+            os.replace(path + ".part", path)
+
+    def load_unit(self, unit, arch):
+        """Verify a group of images and stream it into `docker load` as an OCI layout."""
+        t0 = time.monotonic()
+        digests = []
+        for img in unit["images"]:
+            for d in img.blobs():
+                if d not in digests:
+                    digests.append(d)
+        for d in digests:
+            self.verify(d)
+        index = json.dumps({"schemaVersion": 2,
+                            "mediaType": "application/vnd.oci.image.index.v1+json",
+                            "manifests": [img.entry(arch) for img in unit["images"]]})
+        proc = subprocess.Popen(["docker", "load"], stdin=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=proc.stdin, mode="w|") as tar:
+                for name, data in (("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'),
+                                   ("index.json", index.encode())):
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                for name in ("blobs", "blobs/sha256"):
+                    info = tarfile.TarInfo(name)
+                    info.type, info.mode = tarfile.DIRTYPE, 0o755
+                    tar.addfile(info)
+                for d in digests:
+                    tar.add(self.path(d), arcname="blobs/sha256/" + d.split(":", 1)[1])
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        names = ", ".join(img.name.split("/", 1)[-1] for img in unit["images"])
+        if proc.wait():
+            raise RuntimeError(f"docker load failed for {names}")
+        log(f"pfetch: loaded {names} in {time.monotonic() - t0:.1f}s")
+
+    def run(self, units, arch, load=True, loaders=3):
+        """Download every unit's layers in unit order (one unit after another, each
+        over all connections), loading each unit as soon as its layers are complete."""
+        jobs, remaining, fds, sizes = [], {}, {}, {}
+        for u in units:
+            u["pending"], u["started"] = set(u["layers"]), False
+            for img in u["images"]:
+                for digest, size in sorted(img.layers, key=lambda x: -x[1]):
+                    if digest in sizes:
+                        continue
+                    sizes[digest] = size
+                    fd = os.open(self.path(digest) + ".part",
+                                 os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                    os.ftruncate(fd, size)
+                    fds[digest] = fd
+                    starts = range(0, size, self.chunk)
+                    remaining[digest] = len(starts)
+                    for start in starts:
+                        jobs.append((img.repo, digest, start,
+                                     min(start + self.chunk, size) - 1, fd))
+        total = sum(sizes.values())
         t0, stop = time.monotonic(), threading.Event()
 
         def progress():
@@ -221,12 +337,35 @@ class Fetcher:
 
         threading.Thread(target=progress, daemon=True).start()
         pool = ThreadPoolExecutor(self.workers)
+        loader = ThreadPoolExecutor(loaders)
+        loads = []
+
+        def blob_done(digest):
+            os.close(fds.pop(digest))
+            for u in units:
+                u["pending"].discard(digest)
+                if load and not u["pending"] and not u["started"]:
+                    u["started"] = True
+                    loads.append(loader.submit(self.load_unit, u, arch))
+
         try:
-            for f in as_completed([pool.submit(self.fetch_chunk, *j)
-                                   for j in jobs if j[3] >= j[2]]):
+            # ThreadPoolExecutor works through submissions in order, so the
+            # first unit's chunks get every connection until they are done.
+            futures = {pool.submit(self.fetch_chunk, *j): j[1] for j in jobs}
+            for digest in [d for d, n in remaining.items() if n == 0]:
+                blob_done(digest)
+            for f in as_completed(futures):
                 f.result()
+                digest = futures[f]
+                remaining[digest] -= 1
+                if remaining[digest] == 0:
+                    blob_done(digest)
+                for lf in loads:
+                    if lf.done() and lf.exception():
+                        raise lf.exception()
         except BaseException:
             pool.shutdown(wait=False, cancel_futures=True)
+            loader.shutdown(wait=False, cancel_futures=True)
             raise
         finally:
             stop.set()
@@ -236,24 +375,16 @@ class Fetcher:
             f"({total / el / 1e6:.1f} MB/s, {self.workers} connections, "
             f"{self.redials} redials)")
 
-        def verify(item):
-            digest, (fd, path) = item
-            h, off = hashlib.sha256(), 0
-            while True:
-                buf = os.pread(fd, 1 << 20, off)
-                if not buf:
-                    break
-                h.update(buf)
-                off += len(buf)
-            os.close(fd)
-            if "sha256:" + h.hexdigest() != digest:
-                raise SystemExit(f"pfetch: sha256 mismatch for {digest}")
-            os.replace(path + ".part", path)
-
-        t1 = time.monotonic()
-        with ThreadPoolExecutor(4) as pool:
-            list(pool.map(verify, fds.items()))
-        log(f"pfetch: verified {len(fds)} blobs in {time.monotonic() - t1:.1f}s")
+        if any(not lf.done() for lf in loads):
+            log("pfetch: loading images into docker")
+        try:
+            for lf in loads:
+                lf.result()
+        finally:
+            loader.shutdown(cancel_futures=True)
+        if not load:
+            for digest in sizes:
+                self.verify(digest)
 
 
 def main():
@@ -275,7 +406,7 @@ def main():
     f = Fetcher(base, a.workers, a.chunk_mb << 20, a.dir)
     log(f"pfetch: mirror {base} ({f.http.ip}), linux/{arch}")
 
-    entries, blobs = [], {}
+    images = []
     for ref in a.images:
         repo, tag, digest, name = parse_ref(ref)
         mdig, mtype, msize, man = f.manifest(repo, digest or tag, arch)
@@ -284,35 +415,25 @@ def main():
         if "sha256:" + hashlib.sha256(cfg).hexdigest() != cdig:
             raise SystemExit(f"pfetch: config digest mismatch for {name}")
         f.put_blob(cdig, cfg)
-        for layer in man["layers"]:
-            blobs.setdefault(layer["digest"], (repo, layer["size"]))
-        entries.append({
-            "mediaType": mtype, "digest": mdig, "size": msize,
-            "platform": {"os": "linux", "architecture": arch},
-            "annotations": {"io.containerd.image.name": name,
-                            "org.opencontainers.image.ref.name": tag}})
+        images.append(Image(repo, name, tag, mdig, mtype, msize, cdig,
+                            [(l["digest"], l["size"]) for l in man["layers"]]))
         log(f"pfetch: {name} -> {mdig[:19]} ({len(man['layers'])} layers)")
 
-    f.fetch_blobs(blobs)
-    with open(os.path.join(a.dir, "oci-layout"), "w") as fh:
-        json.dump({"imageLayoutVersion": "1.0.0"}, fh)
-    with open(os.path.join(a.dir, "index.json"), "w") as fh:
-        json.dump({"schemaVersion": 2,
-                   "mediaType": "application/vnd.oci.image.index.v1+json",
-                   "manifests": entries}, fh)
-
-    if not a.no_load:
-        log("pfetch: loading images into docker")
-        t1 = time.monotonic()
-        tar = subprocess.Popen(["tar", "-C", a.dir, "-cf", "-", "oci-layout",
-                                "index.json", "blobs"], stdout=subprocess.PIPE)
-        load = subprocess.run(["docker", "load"], stdin=tar.stdout)
-        tar.stdout.close()
-        if tar.wait() or load.returncode:
-            raise SystemExit("pfetch: docker load failed")
-        log(f"pfetch: docker load took {time.monotonic() - t1:.1f}s")
-    if not a.keep:
-        shutil.rmtree(a.dir, ignore_errors=True)
+    images.sort(key=lambda img: -img.size)
+    try:
+        f.run(group_units(images), arch, load=not a.no_load)
+        if a.no_load:
+            with open(os.path.join(a.dir, "oci-layout"), "w") as fh:
+                json.dump({"imageLayoutVersion": "1.0.0"}, fh)
+            with open(os.path.join(a.dir, "index.json"), "w") as fh:
+                json.dump({"schemaVersion": 2,
+                           "mediaType": "application/vnd.oci.image.index.v1+json",
+                           "manifests": [img.entry(arch) for img in images]}, fh)
+    except (OSError, RuntimeError) as e:
+        raise SystemExit(f"pfetch: {e}")
+    finally:
+        if not a.keep:
+            shutil.rmtree(a.dir, ignore_errors=True)
     log(f"pfetch: total {time.monotonic() - t0:.1f}s")
 
 

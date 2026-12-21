@@ -401,7 +401,7 @@ pfetch_drain() {
         line="${line%, * redials)})"
         printf "\r\033[K"
         ok "${line^}"
-        pf_status="Verifying downloads"
+        pf_status="Loading images into Docker"
         ;;
       "pfetch: loading"*)
         pf_status="Loading images into Docker"
